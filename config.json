@@ -2,7 +2,10 @@
     "whisper": {
         "bin": null,
         "model": "large-v3",
-        "model_path": null
+        "model_path": null,
+        "server": {
+            "bin": "whisper.cpp/build-server/bin/whisper-server"
+        }
     },
 
     "store": {

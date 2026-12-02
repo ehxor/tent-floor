@@ -39,7 +39,10 @@ import struct
 import os
 import select
 import base64
+import socket
+import urllib.error
 import urllib.request
+import uuid
 from collections import deque
 import numpy as np
 from pathlib import Path
@@ -262,6 +265,29 @@ def pcm_to_wav_bytes(audio_np):
     return bytes(buf)
 
 
+def clean_whisper_output(stdout):
+    """whisper's text output, one segment per line, as one line of transcript.
+
+    whisper-cli and whisper-server print the same format, and both go through
+    here so the same audio comes back as the same text whichever ran it.
+    """
+    lines = []
+    for line in stdout.splitlines():
+        text = line.strip()
+        if text.startswith("[") and "-->" in text:
+            bracket_end = text.rfind("]")
+            if bracket_end >= 0:
+                text = text[bracket_end + 1:].strip()
+        text = re.sub(r'\*[^*]+\*', '', text).strip()
+        text = re.sub(r'\[[^\]]*\]', '', text).strip()
+        text = re.sub(r'\([^)]*\)', '', text).strip()
+        # What is left of a split character is noise, not text.
+        text = text.replace("�", "").strip()
+        if text and text not in HALLUCINATIONS:
+            lines.append(text)
+    return " ".join(lines)
+
+
 def transcribe_chunk(whisper_bin, model_path, wav_bytes, prompt=None, beam_size=BEAM_SIZE,
                      on_error=None):
     """Returns the transcript, "" when there was nothing transcribable, or None
@@ -299,21 +325,7 @@ def transcribe_chunk(whisper_bin, model_path, wav_bytes, prompt=None, beam_size=
                 on_error("whisper_exit",
                          f"whisper exited {result.returncode}: " + " | ".join(tail))
             return None
-        lines = []
-        for line in result.stdout.splitlines():
-            text = line.strip()
-            if text.startswith("[") and "-->" in text:
-                bracket_end = text.rfind("]")
-                if bracket_end >= 0:
-                    text = text[bracket_end + 1:].strip()
-            text = re.sub(r'\*[^*]+\*', '', text).strip()
-            text = re.sub(r'\[[^\]]*\]', '', text).strip()
-            text = re.sub(r'\([^)]*\)', '', text).strip()
-            # What is left of a split character is noise, not text.
-            text = text.replace("�", "").strip()
-            if text and text not in HALLUCINATIONS:
-                lines.append(text)
-        return " ".join(lines)
+        return clean_whisper_output(result.stdout)
     except subprocess.TimeoutExpired:
         print(f"[debug] whisper timeout (>60s)")
         if on_error is not None:
@@ -328,6 +340,206 @@ def transcribe_chunk(whisper_bin, model_path, wav_bytes, prompt=None, beam_size=
         return None
     finally:
         os.unlink(tmp.name)
+
+
+# ===================================================================
+# whisper-server: the model stays loaded between transmissions
+# ===================================================================
+# whisper-cli loads large-v3 from disk on every call. On Jarvis that is ~2.1s
+# of a typical ~2.4s transmission, so ~90% of the transcription worker's time
+# went to loading the model, not running it. whisper-server loads it once.
+WHISPER_SERVER_PORT = 8178
+WHISPER_SERVER_TIMEOUT_S = 60
+# A server that will not come up (port taken, bad model) is retried this often
+# rather than on every transmission; whisper-cli carries the load meanwhile.
+WHISPER_SERVER_RESTART_S = 30
+
+
+class WhisperServerUnreachable(Exception):
+    """Nothing answered: the server is down, not the transmission bad.
+    The caller can retry this audio elsewhere without double-spending."""
+
+
+def _multipart(fields, file_field, filename, file_bytes):
+    boundary = uuid.uuid4().hex
+    body = bytearray()
+    for name, value in fields.items():
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f"name=\"{name}\"\r\n\r\n{value}\r\n").encode("utf-8")
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
+             f"filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n").encode("utf-8")
+    body += file_bytes
+    body += f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+def transcribe_chunk_server(server_url, wav_bytes, prompt=None, beam_size=BEAM_SIZE,
+                            on_error=None, timeout=WHISPER_SERVER_TIMEOUT_S):
+    """transcribe_chunk against a running whisper-server, with the same
+    contract: text, "" for nothing transcribable, None when whisper failed.
+
+    Raises WhisperServerUnreachable when no server answered, so the caller
+    can fall back to whisper-cli instead of losing the transmission to an
+    outage of the server rather than of whisper.
+    """
+    # best_of is sent because the server's default (2) is not whisper-cli's
+    # (5); it only matters when decoding falls back to sampling, but the two
+    # paths should decode identically.
+    fields = {"response_format": "text", "language": "en", "no_timestamps": "true",
+              "beam_size": str(beam_size), "best_of": "5"}
+    if prompt:
+        fields["prompt"] = prompt
+    body, content_type = _multipart(fields, "file", "chunk.wav", wav_bytes)
+    req = urllib.request.Request(server_url, data=body,
+                                 headers={"Content-Type": content_type})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace").strip()[:200]
+        print(f"[debug] whisper-server failed (HTTP {e.code}): {detail}")
+        if on_error is not None:
+            on_error("whisper_exit", f"whisper-server HTTP {e.code}: {detail}")
+        return None
+    except (TimeoutError, socket.timeout):
+        print(f"[debug] whisper-server timeout (>{timeout}s)")
+        if on_error is not None:
+            on_error("whisper_timeout", f"whisper-server did not answer within {timeout}s")
+        return None
+    except (urllib.error.URLError, ConnectionError) as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            print(f"[debug] whisper-server timeout (>{timeout}s)")
+            if on_error is not None:
+                on_error("whisper_timeout", f"whisper-server did not answer within {timeout}s")
+            return None
+        raise WhisperServerUnreachable(str(reason)) from e
+    except Exception as e:
+        print(f"[debug] whisper-server failed ({type(e).__name__}: {e})")
+        if on_error is not None:
+            on_error("whisper_failed", f"{type(e).__name__}: {e}")
+        return None
+    # Decoded leniently for the same reason as whisper-cli's stdout: tokens
+    # are bytes, and a character split across two is invalid UTF-8.
+    return clean_whisper_output(raw.decode("utf-8", errors="replace"))
+
+
+class WhisperServer:
+    """A whisper-server child process, with whisper-cli as the fallback.
+
+    The server is an optimisation, never a dependency: until it answers
+    /health, after it dies, or while it is restarting, transcribe() runs
+    whisper-cli exactly as before. A transmission is only lost to whisper
+    failing on it, never to the server being down.
+
+    A server that times out is killed and restarted rather than reused: it
+    transcribes under one lock, so a wedged request would stall every one
+    after it.
+    """
+
+    def __init__(self, server_bin, whisper_bin, model_path, port=WHISPER_SERVER_PORT,
+                 threads=4):
+        self.server_bin = server_bin
+        self.whisper_bin = whisper_bin
+        self.model_path = model_path
+        self.port = port
+        self.threads = threads
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.proc = None
+        self.stderr_tail = StderrTail()
+        self.ready = False
+        self.last_start = 0.0
+        self.fallbacks = 0
+
+    def start(self):
+        self.stop()
+        cmd = [self.server_bin, "--model", self.model_path, "--host", "127.0.0.1",
+               "--port", str(self.port), "--threads", str(self.threads),
+               "--language", "en", "--no-timestamps"]
+        self.last_start = time.monotonic()
+        self.ready = False
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE)
+        except OSError as e:
+            print(f"[warn] whisper-server did not start ({e}); using whisper-cli")
+            self.proc = None
+            return
+        self.stderr_tail = StderrTail()
+        threading.Thread(target=_drain_stderr, args=(self.proc, self.stderr_tail),
+                         daemon=True).start()
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
+        self.ready = False
+
+    def _healthy(self, timeout=0.5):
+        try:
+            with urllib.request.urlopen(self.base_url + "/health", timeout=timeout) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def wait_ready(self, timeout=120):
+        """Block until the model is loaded, for startup; False on giving up."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.proc is None or self.proc.poll() is not None:
+                return False
+            if self._healthy():
+                self.ready = True
+                return True
+            time.sleep(0.25)
+        return False
+
+    def _usable(self):
+        if self.ready and self.proc is not None and self.proc.poll() is None:
+            return True
+        if self.proc is not None and self.proc.poll() is None:
+            # Started but not yet answering: model still loading.
+            self.ready = self._healthy()
+            return self.ready
+        # Dead or never started. Restart, but not more often than
+        # WHISPER_SERVER_RESTART_S, so a server that cannot bind its port
+        # does not cost a spawn per transmission.
+        if time.monotonic() - self.last_start >= WHISPER_SERVER_RESTART_S:
+            if self.proc is not None:
+                tail = " | ".join(self.stderr_tail.snapshot()[-3:])
+                print(f"[warn] whisper-server exited {self.proc.returncode}; "
+                      f"restarting ({tail})")
+            self.start()
+        return False
+
+    def transcribe(self, wav_bytes, prompt=None, beam_size=BEAM_SIZE, on_error=None):
+        if self._usable():
+            server_errors = []
+            try:
+                text = transcribe_chunk_server(
+                    self.base_url + "/inference", wav_bytes, prompt=prompt,
+                    beam_size=beam_size,
+                    on_error=lambda k, d: server_errors.append((k, d)))
+            except WhisperServerUnreachable as e:
+                print(f"[warn] whisper-server unreachable ({e}); "
+                      f"falling back to whisper-cli")
+                self.ready = False
+            else:
+                if server_errors and server_errors[0][0] == "whisper_timeout":
+                    print("[warn] whisper-server timed out; restarting it")
+                    self.start()
+                if on_error is not None:
+                    for kind, detail in server_errors:
+                        on_error(kind, detail)
+                return text
+        self.fallbacks += 1
+        return transcribe_chunk(self.whisper_bin, self.model_path, wav_bytes,
+                                prompt=prompt, beam_size=beam_size, on_error=on_error)
 
 
 # ===================================================================
@@ -897,6 +1109,11 @@ def main():
     parser.add_argument("--model", "-m", default="large-v3")
     parser.add_argument("--model-path", "-M")
     parser.add_argument("--whisper-bin", "-w")
+    parser.add_argument("--whisper-server", metavar="BIN",
+                        help="Keep the model loaded in this whisper-server "
+                             "instead of loading it per transmission (also "
+                             "whisper.server.bin in config.json). It must be "
+                             "built with patches/whisper-server-reset-state.patch.")
     parser.add_argument("--no-tones", action="store_true")
     parser.add_argument("--no-color", action="store_true")
     parser.add_argument("--debug-vad", action="store_true")
@@ -1103,6 +1320,39 @@ def main():
         print(f"[error] Model file not found for '{model_name}'.")
         sys.exit(1)
     print(f"[init] Model: {model_path}")
+
+    # --- whisper-server (optional) ---
+    # `"server": {"bin": "...", "port": 8178, "threads": 4}`. There is no
+    # default bin: a stock whisper-server reuses one decoder state across
+    # requests, so the same audio transcribes differently depending on what
+    # came before it (0/12 clips stable over 4 rounds on our traffic, against
+    # 12/12 for whisper-cli). It runs, and looks fine, so it has to be chosen
+    # on purpose: build it with patches/whisper-server-reset-state.patch.
+    server_cfg = dict(w_cfg.get("server") or {})
+    if args.whisper_server:
+        server_cfg["bin"] = args.whisper_server
+    whisper_server = None
+    if server_cfg:
+        server_bin = server_cfg.get("bin")
+        if not server_bin:
+            print("[warn] whisper.server has no bin; using whisper-cli "
+                  "(see patches/whisper-server-reset-state.patch)")
+        elif not Path(server_bin).exists():
+            print(f"[warn] whisper-server not found at {server_bin}; using whisper-cli")
+        else:
+            whisper_server = WhisperServer(
+                server_bin, whisper_bin, model_path,
+                port=server_cfg.get("port", WHISPER_SERVER_PORT),
+                threads=server_cfg.get("threads", 4))
+            whisper_server.start()
+            t0 = time.monotonic()
+            if whisper_server.wait_ready():
+                print(f"[init] whisper-server: {whisper_server.base_url} "
+                      f"(model loaded in {time.monotonic() - t0:.1f}s)")
+            else:
+                tail = " | ".join(whisper_server.stderr_tail.snapshot()[-3:])
+                print(f"[warn] whisper-server not ready; using whisper-cli "
+                      f"until it is ({tail})")
 
     # --- Build lookups ---
     stream_group_map = {}   # stream_name -> group_name
@@ -1606,6 +1856,8 @@ def main():
         with managed_lock:
             for ms in managed_streams:
                 kill_ffmpeg(ms["proc"])
+        if whisper_server is not None:
+            whisper_server.stop()
         sys.exit(exit_code)
 
     signal.signal(signal.SIGINT, shutdown)
@@ -1667,9 +1919,14 @@ def main():
         with transcribe_lock:
             t0 = time.monotonic()
             wav_bytes = pcm_to_wav_bytes(audio_np)
-            text = transcribe_chunk(whisper_bin, model_path, wav_bytes,
-                                     prompt=prompt, beam_size=BEAM_SIZE,
-                                     on_error=lambda k, d: whisper_error.append((k, d)))
+            on_error = lambda k, d: whisper_error.append((k, d))
+            if whisper_server is not None:
+                text = whisper_server.transcribe(wav_bytes, prompt=prompt,
+                                                 beam_size=BEAM_SIZE, on_error=on_error)
+            else:
+                text = transcribe_chunk(whisper_bin, model_path, wav_bytes,
+                                         prompt=prompt, beam_size=BEAM_SIZE,
+                                         on_error=on_error)
             elapsed = time.monotonic() - t0
 
         transcribe_health = stream_health.get(stream_name, {}).get("transcribe")
