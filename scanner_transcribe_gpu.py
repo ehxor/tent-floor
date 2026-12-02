@@ -343,6 +343,48 @@ def transcribe_chunk(whisper_bin, model_path, wav_bytes, prompt=None, beam_size=
 
 
 # ===================================================================
+# Degenerate output: "... ... ..." from clear speech
+# ===================================================================
+# Beam search occasionally locks onto " ..." on a long transmission and
+# repeats it until end-of-text: 17 tokens of dots from 22s of clear speech.
+# whisper.cpp's own guard against repetition (temperature fallback on low
+# entropy) only looks at outputs over 32 tokens, and the dots are confident
+# enough to pass the logprob check, so whisper accepts them first time.
+# A different beam width decodes the same audio cleanly, so retry with one.
+DEGENERATE_RETRY_BEAMS = (5, 1)
+
+
+def is_degenerate(text):
+    """Text with no letters or digits at all: whisper heard something but
+    produced only punctuation. Not "" — that is a verdict of silence."""
+    return bool(text) and not any(c.isalnum() for c in text)
+
+
+def transcribe_with_retry(run, beam_size=BEAM_SIZE, retry_beams=DEGENERATE_RETRY_BEAMS):
+    """run(beam_size) -> text / "" / None, as transcribe_chunk returns.
+
+    Retries degenerate output at each of retry_beams until one gives real
+    text. If none does, or whisper fails on a retry, the original output is
+    returned: it still carries the clip to the feed, where it can be played,
+    instead of "" condemning speech as silence.
+    """
+    text = run(beam_size)
+    if not is_degenerate(text):
+        return text
+    for beam in retry_beams:
+        if beam == beam_size:
+            continue
+        print(f"[warn] whisper gave only punctuation at beam {beam_size}; "
+              f"retrying at beam {beam}")
+        retry = run(beam)
+        if retry is None:
+            break
+        if retry and not is_degenerate(retry):
+            return retry
+    return text
+
+
+# ===================================================================
 # whisper-server: the model stays loaded between transmissions
 # ===================================================================
 # whisper-cli loads large-v3 from disk on every call. On Jarvis that is ~2.1s
@@ -1921,12 +1963,13 @@ def main():
             wav_bytes = pcm_to_wav_bytes(audio_np)
             on_error = lambda k, d: whisper_error.append((k, d))
             if whisper_server is not None:
-                text = whisper_server.transcribe(wav_bytes, prompt=prompt,
-                                                 beam_size=BEAM_SIZE, on_error=on_error)
+                run = lambda beam: whisper_server.transcribe(
+                    wav_bytes, prompt=prompt, beam_size=beam, on_error=on_error)
             else:
-                text = transcribe_chunk(whisper_bin, model_path, wav_bytes,
-                                         prompt=prompt, beam_size=BEAM_SIZE,
-                                         on_error=on_error)
+                run = lambda beam: transcribe_chunk(
+                    whisper_bin, model_path, wav_bytes, prompt=prompt,
+                    beam_size=beam, on_error=on_error)
+            text = transcribe_with_retry(run, beam_size=BEAM_SIZE)
             elapsed = time.monotonic() - t0
 
         transcribe_health = stream_health.get(stream_name, {}).get("transcribe")

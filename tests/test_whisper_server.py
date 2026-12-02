@@ -161,5 +161,64 @@ class Fallback(unittest.TestCase):
         start.assert_not_called()
 
 
+class DegenerateRetry(unittest.TestCase):
+    """Beam search sometimes turns clear speech into "... ... ...", which
+    whisper.cpp's own fallback lets through when it is under 32 tokens."""
+
+    DOTS = "... ... ... ... ... ... ... ..."
+
+    def run_with(self, outputs):
+        beams = []
+
+        def run(beam):
+            beams.append(beam)
+            return outputs[len(beams) - 1]
+        return stg.transcribe_with_retry(run, beam_size=3, retry_beams=(5, 1)), beams
+
+    def test_real_text_is_not_retried(self):
+        self.assertEqual(self.run_with(["Engine 3 copy"]), ("Engine 3 copy", [3]))
+
+    def test_silence_and_failure_are_not_retried(self):
+        self.assertEqual(self.run_with([""]), ("", [3]))
+        self.assertEqual(self.run_with([None]), (None, [3]))
+
+    def test_dots_are_retried_at_a_wider_beam(self):
+        self.assertEqual(self.run_with([self.DOTS, "False alarm, copy"]),
+                         ("False alarm, copy", [3, 5]))
+
+    def test_greedy_is_tried_when_the_wider_beam_also_degenerates(self):
+        self.assertEqual(self.run_with([self.DOTS, self.DOTS, "Copy that"]),
+                         ("Copy that", [3, 5, 1]))
+
+    def test_all_retries_degenerate_keeps_the_original_not_silence(self):
+        # "" would delete a clip that has speech in it.
+        self.assertEqual(self.run_with([self.DOTS, "...", "-"]),
+                         (self.DOTS, [3, 5, 1]))
+
+    def test_a_retry_hearing_silence_does_not_win(self):
+        self.assertEqual(self.run_with([self.DOTS, "", "Copy"]),
+                         ("Copy", [3, 5, 1]))
+
+    def test_whisper_failing_on_a_retry_stops_retrying(self):
+        self.assertEqual(self.run_with([self.DOTS, None]), (self.DOTS, [3, 5]))
+
+    def test_the_configured_beam_is_not_retried_twice(self):
+        beams = []
+
+        def run(beam):
+            beams.append(beam)
+            return self.DOTS if beam == 5 else "Copy"
+        self.assertEqual(stg.transcribe_with_retry(run, beam_size=5, retry_beams=(5, 1)),
+                         "Copy")
+        self.assertEqual(beams, [5, 1])
+
+    def test_degenerate_means_no_letters_or_digits(self):
+        self.assertTrue(stg.is_degenerate("... ... ..."))
+        self.assertTrue(stg.is_degenerate("- - !"))
+        self.assertFalse(stg.is_degenerate(""))
+        self.assertFalse(stg.is_degenerate(None))
+        self.assertFalse(stg.is_degenerate("... 10-4 ..."))
+
+
 if __name__ == "__main__":
     unittest.main()
