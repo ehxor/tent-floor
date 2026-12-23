@@ -775,8 +775,12 @@ def stream_reader_thread(stream_name, ffmpeg_proc, work_queue, stop_event, debug
             # Data is available, reset timeout counter
             consecutive_timeouts = 0
 
+            # os.read returns whatever select saw, where stdout.read(n) blocks
+            # until it has all n bytes. An ffmpeg that stalls mid-chunk then
+            # left this thread stuck in read(), never reaching the stall
+            # check above. raw_buffer below already reassembles partial reads.
             try:
-                data = ffmpeg_proc.stdout.read(mini_chunk_bytes)
+                data = os.read(ffmpeg_proc.stdout.fileno(), mini_chunk_bytes)
             except Exception as e:
                 print(f"[{format_timestamp()}] [{stream_name}] READ ERROR: {type(e).__name__}: {e}")
                 exited("read_error", f"reading ffmpeg output failed: {type(e).__name__}: {e}")
@@ -786,9 +790,7 @@ def stream_reader_thread(stream_name, ffmpeg_proc, work_queue, stop_event, debug
                 print(f"[{format_timestamp()}] [{stream_name}] EOF: stdout closed")
                 exited("eof", "ffmpeg closed its output")
                 break
-            if len(data) < mini_chunk_bytes:
-                print(f"[{format_timestamp()}] [{stream_name}] PARTIAL READ: {len(data)}/{mini_chunk_bytes} bytes")
-            
+
             # Update activity tracking
             update_stream_activity(stream_name)
             
@@ -1692,13 +1694,16 @@ def main():
 
         stderr is left to its drain thread, which closes it at EOF. Closing it
         here would contend with that thread's readline for the buffer lock.
+
+        stdout is closed only once ffmpeg is dead, for the same reason. On
+        2026-11-29 a Kelowna ffmpeg ignored SIGTERM while its reader sat inside
+        stdout.read(); close() waited on the buffer lock that read held, so the
+        watchdog blocked here holding managed_lock. No stream was restarted for
+        hours after that, and SIGTERM to the scanner hung too. Once ffmpeg is
+        dead, the reader's read() sees EOF and lets go of the lock.
         """
         try:
             proc.terminate()
-        except Exception:
-            pass
-        try:
-            proc.stdout.close()  # Unblocks the reader thread's read() call
         except Exception:
             pass
         try:
@@ -1709,6 +1714,10 @@ def main():
                 proc.wait(timeout=2)
             except Exception:
                 pass
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
 
     def record_restart(ms, kind, detail):
         """Record why a stream is being restarted, with ffmpeg's last words."""
