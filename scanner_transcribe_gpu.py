@@ -51,6 +51,8 @@ from urllib.parse import urlparse
 import events
 import clips
 import outputs
+import incident_summary
+import shift_change
 from store import DEFAULT_DB_PATH, DEFAULT_RETENTION_DAYS, Store
 
 # ---------------------------------------------------------------------------
@@ -158,7 +160,7 @@ class GroupOutputs:
                          {"content": event["render"]["discord"]},
                          {"Content-Type": "application/json",
                           "User-Agent": "ScannerFeed/1.0"})
-        if self.feed_url:
+        if self.feed_url and event["type"] not in outputs.FeedDestination.excluded_types:
             _post_inline(self.feed_url.rstrip("/") + "/ingest",
                          {"line": event["render"]["plain"],
                           "type": events.legacy_line_type(event)},
@@ -1005,6 +1007,8 @@ def load_config(config_path):
         "whisper": whisper_cfg,
         "store": store_cfg,
         "audio": audio_cfg,
+        "shift_change": shift_change.parse_config(raw.get("shift_change")),
+        "incident_summary": incident_summary.parse_config(raw.get("incident_summary")),
         "groups": groups,
         "all_streams": all_streams,
     }
@@ -1557,6 +1561,60 @@ def main():
             print(f"[init] Output workers: {names}")
         else:
             print("[init] Output workers: none configured")
+
+    # --- Shift change ---
+    # Summaries are appended to the log like any other event, so they need the
+    # store, and they are Discord-only, so only streams in a group with a
+    # webhook get one.
+    shift_cfg = config.get("shift_change")
+    if shift_cfg is not None:
+        targets = [(group_name, s["name"], g["outputs"].emit)
+                   for group_name, g in groups.items()
+                   if g["outputs"].discord_webhook
+                   for s in g["streams"]]
+        if store is None:
+            print("[init] Shift change: disabled (needs the state store)")
+        elif not targets:
+            print("[init] Shift change: disabled (no group has a Discord webhook)")
+        else:
+            summarizer = shift_change.make_summarizer(shift_cfg)
+            if summarizer is None:
+                print("[warn] Shift change: no OpenAI API key "
+                      "(shift_change.openai.api_key) and no local base_url; "
+                      "summaries will be the automatic fallback only")
+            shift_change.ShiftScheduler(
+                store.events, store.kv, targets, shift_cfg, summarizer, stop_event,
+                health=events.PollerHealth("shift_change", target="llm",
+                                           emit=store.events.append),
+            ).start()
+            times = ", ".join(f"{h:02d}:{m:02d}" for h, m in shift_cfg["times"])
+            print(f"[init] Shift change: {times} {shift_cfg['timezone']}, "
+                  f"{len(targets)} stream(s)"
+                  + (f", {shift_change.describe(summarizer)}" if summarizer else ""))
+
+    # --- Incident summaries ---
+    # Same shape as Shift Change: appended to the log, Discord-only. No local
+    # fallback — see incident_summary.py.
+    incident_cfg = config.get("incident_summary")
+    if incident_cfg is not None:
+        targets = incident_summary.targets_for(groups)
+        summarizer = incident_summary.make_summarizer(incident_cfg)
+        if store is None:
+            print("[init] Incident summaries: disabled (needs the state store)")
+        elif not targets:
+            print("[init] Incident summaries: disabled (no group with PulsePoint "
+                  "has a Discord webhook)")
+        elif summarizer is None:
+            print("[warn] Incident summaries: disabled (no API key in "
+                  "incident_summary.openai.api_key)")
+        else:
+            incident_summary.IncidentSummaryWorker(
+                store.events, store.kv, targets, incident_cfg, summarizer, stop_event,
+                health=events.PollerHealth("incident_summary", target="llm",
+                                           emit=store.events.append),
+            ).start()
+            print(f"[init] Incident summaries: {', '.join(targets)}, "
+                  f"{shift_change.describe(summarizer)}")
 
     # --- Tone lookup reloader (per-stream) ---
     if stream_tone_detectors:

@@ -18,6 +18,26 @@
         "retention_days": 7,
         "bitrate": "16k"
     },
+    "shift_change": {
+        "enabled": true,
+        "openai": {
+            "base_url": "http://127.0.0.1:11435/v1",
+            "model": "scanner-qwen14b",
+            "timeout_s": 600
+        },
+        "fallback": {
+            "base_url": "http://localhost:11434/v1",
+            "model": "gemma4-shift"
+        }
+    },
+    "incident_summary": {
+        "enabled": true,
+        "openai": {
+            "base_url": "http://127.0.0.1:11435/v1",
+            "model": "scanner-qwen14b",
+            "timeout_s": 300
+        }
+    },
     "groups": {
         "bc-fires": {
             "outputs": {
