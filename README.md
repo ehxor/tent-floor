@@ -14,6 +14,8 @@ Live transcription and monitoring of emergency radio scanner streams with two-to
 - **Web Feed**: Cloudflare Workers-based live feed with auto-refresh UI
 - **Admin UI**: Local web page for searching transcripts and playing the matching audio
 - **Discord Integration**: Optional Discord webhook notifications
+- **Shift Change**: At 07:00 and 19:00, an LLM-written summary of each stream's major events over the past 12 hours, posted to Discord
+- **Incident Summaries**: When a PulsePoint incident clears, an LLM-written summary of it and of any radio traffic about it, posted to Discord
 
 ## Requirements
 
@@ -80,7 +82,7 @@ python scanner_transcribe_gpu.py --config config.json
 | `BROADCASTIFY_PASSWORD` | Broadcastify premium password |
 | `SCANNER_FEED_TOKEN_VANCOUVER_ISLAND` | Ingest token for the Vancouver Island Worker feed |
 | `SCANNER_FEED_TOKEN_INTERIOR` | Ingest token for the Interior Worker feed |
-
+| `OPENAI_API_KEY` | OpenAI API key for [Shift Change](#shift-change) summaries |
 Broadcastify credentials are sent as an HTTP basic auth header rather than as
 userinfo in the stream URL, which keeps the plaintext password out of the
 process list. Basic auth is only base64, so treat this as obfuscation rather
@@ -218,6 +220,105 @@ This is an admin tool, not part of the public feed:
 | `--verbose` | off | Log every request |
 
 Playback needs a browser that handles Ogg Opus — Firefox and Chrome have for years; Safari only in recent versions. If a clip downloads instead of playing, that is the likely cause.
+
+## Shift Change
+
+At each shift boundary (07:00 and 19:00 local by default), every stream in a group with a Discord webhook gets a look back over the shift that just ended. If something major happened, a summary goes to Discord. If not, nothing is posted. It is off by default:
+
+```json
+"shift_change": {
+  "enabled": true,
+  "times": ["07:00", "19:00"],
+  "timezone": "America/Vancouver",
+  "min_score": 6,
+  "openai": { "api_key": "${OPENAI_API_KEY}", "model": "gpt-5-mini" },
+  "fallback": { "base_url": "http://localhost:11434/v1", "model": "gemma4-shift" }
+}
+```
+
+It runs in two stages:
+
+1. **Scoring, without an LLM.** The shift's transcripts, tone pages, CAD and wildfire events are split into clusters wherever the stream goes quiet for 15 minutes. Each cluster is scored on dispatch phrases ("structure fire", "mutual aid", …; override with `keywords`), multi-unit CAD incidents, several units paged together, a declared wildfire, and volume. A cluster also needs radio traffic or a tone page on the stream itself, because CAD events belong to the whole group and would otherwise be reported once per stream. If no cluster reaches `min_score`, there is no API call and no post.
+2. **Summarising.** The candidate clusters go to OpenAI's chat completions API with a strict JSON schema. Every item must cite the lines it relies on. An item that cites nothing from the prompt is dropped, and item times come from the cited events rather than from the model. The prompt tells the model to leave out names, house numbers and medical details. `openai.base_url` points it at any OpenAI-compatible endpoint, including a local model server such as Ollama (`http://<host>:11434/v1`), which needs no `api_key`. `openai.timeout_s` (default 300) is per attempt; raise it if a local model that thinks first keeps timing out. `openai.max_tokens` (default 1500) caps the answer, so a model that gets stuck repeating itself fails in minutes and moves on to the fallback instead of using up the whole timeout. Real answers run 200–450 tokens. An answer cut off at the limit is not retried. The default is not sent to OpenAI itself (`base_url` left unset), whose reasoning models reject `max_tokens`. Set it to `null` to send no limit. With Ollama, set the context length on the server (a Modelfile with `PARAMETER num_ctx 32768`, or `OLLAMA_CONTEXT_LENGTH`): its default is a few thousand tokens and it silently drops whatever does not fit, so the model would summarise part of the shift.
+
+`fallback` is an optional second endpoint in the same shape as `openai`. It is tried whenever the first fails in any way: an error, a timeout, a rejected key or an answer that is not JSON. The shipped config uses the [LAN model server](#lan-model-server) first, with a 600-second timeout, and the local Ollama model behind it. If both are unreachable after a few retries, the key is rejected, or no LLM is configured, the post is still made from the scores alone and labelled as automatic. Failures are recorded as `poller.error` events for `shift_change llm`, so they show up in `store.py --health`. Each stream's last completed shift is kept in the store, so a restart neither repeats a shift nor misses one. A shift missed by more than 4 hours is skipped rather than posted late. The event ID is derived from the stream and shift, so even a forced rerun cannot post twice.
+
+Summaries are `shift.summary` events with tier `sensitive`, because they are built from transcripts. The web feed does not receive them.
+
+Tune `min_score` and `keywords` against real shifts with the dry run. It opens the store read-only and posts nothing:
+
+```bash
+python shift_change.py -c config.json -s "Mid Island" --no-llm              # scores + automatic summary
+python shift_change.py -c config.json -s "Mid Island" --end "2026-10-26 07:00"  # with the LLM
+```
+
+`--base-url`, `--model` and `--api-key-env VAR` override the primary endpoint for one run, to try a provider without changing the config the scanner reads.
+
+## Incident Summaries
+
+When a PulsePoint incident clears, the group's Discord gets a short summary of it: what it was, where, which units, how long it was open, and anything the group's scanner streams said about it. Only groups that poll PulsePoint and have a Discord webhook get them. It is off by default:
+
+```json
+"incident_summary": {
+  "enabled": true,
+  "openai": { "base_url": "http://127.0.0.1:11435/v1", "model": "scanner-qwen14b", "timeout_s": 300 }
+}
+```
+
+The shipped config points at Ollama on a LAN machine, `marvin.local`; see [LAN model server](#lan-model-server).
+
+The model is given the incident's CAD lines and every transcript and tone page on the group's streams from two minutes before it opened until it cleared, and is told to use radio only when it is clearly about this incident. Like Shift Change, the summary must cite the lines it rests on, and times come from the CAD events.
+
+There is no local fallback, on purpose: the local model shares the GPU with transcription. If the endpoint still fails after two retries, the incident is not summarised (the CLEARED line has already been posted) and the failure is recorded as a `poller.error` for `incident_summary llm`. The worker waits two minutes after a clear so the last transmissions are transcribed, keeps its place in the log across restarts, and skips clears more than an hour old.
+
+Summaries are `incident.summary` events with tier `sensitive`. The web feed does not receive them. Dry-run against the live store, which writes and posts nothing:
+
+```bash
+python incident_summary.py -c config.json                     # the latest clear
+python incident_summary.py -c config.json --recent 5
+python incident_summary.py -c config.json --incident 2172403
+```
+
+## LAN Model Server
+
+Incident summaries and Shift Change's first choice run on Ollama on `marvin.local`, a mini PC on the LAN (Ryzen 7 7735HS, Radeon 680M iGPU, 19 GiB shared RAM). They are kept off this machine's GPU, which belongs to transcription. The scanner reaches its OpenAI-compatible endpoint through an SSH tunnel, at `http://127.0.0.1:11435/v1`, and it takes no key.
+
+The model is `scanner-qwen14b`: `qwen2.5:14b` with a 32k context, because Ollama's default context there is 4096 tokens and a prompt at the 60,000-character cap is about 18,000. It was made with:
+
+```bash
+printf 'FROM qwen2.5:14b\nPARAMETER num_ctx 32768\n' > Modelfile
+ollama create scanner-qwen14b -f Modelfile
+```
+
+The Ollama service needs this override (`sudo systemctl edit ollama`):
+
+```ini
+[Service]
+Environment="OLLAMA_HOST=0.0.0.0"
+Environment="OLLAMA_VULKAN=1"
+Environment="OLLAMA_IGPU_ENABLE=1"
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+```
+
+`OLLAMA_HOST` lets the LAN reach it. Without `OLLAMA_IGPU_ENABLE`, Ollama ignores the integrated GPU and runs on the CPU, about ten times slower. Without flash attention, the GPU reads long prompts at a sixth of the speed. On the 680M the 14b reads about 80–100 prompt tokens/s and writes about 5 tokens/s: about a minute for a typical incident, three for one at the cap.
+
+The tunnel is there because of macOS Local Network privacy. Python is blocked from reaching any LAN address, by name or IP, and fails with `No route to host`. That includes Python started over SSH or in `screen`, where there is no app to grant the permission to. Apple's own `/usr/bin/ssh` is exempt, and loopback is not the local network, so `ssh` forwards the port and the scanner only talks to `127.0.0.1`. Port 11435 is used because 11434 is this machine's own Ollama, which serves the Shift Change fallback.
+
+The tunnel is a LaunchAgent, `~/Library/LaunchAgents/ca.elliotrushton.marvin-ollama-tunnel.plist`. It starts at login and launchd restarts it within 30 seconds if it dies. It runs:
+
+```bash
+/usr/bin/ssh -N -L 127.0.0.1:11435:127.0.0.1:11434 -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 marvin.local
+```
+
+```bash
+launchctl print gui/$(id -u)/ca.elliotrushton.marvin-ollama-tunnel   # state, pid, runs
+curl -s http://127.0.0.1:11435/api/version                            # through the tunnel
+launchctl kickstart -k gui/$(id -u)/ca.elliotrushton.marvin-ollama-tunnel  # restart it
+```
+
+Its errors go to `/tmp/marvin-ollama-tunnel.log`. When the tunnel or marvin is down, incident summaries are skipped and Shift Change falls back to the local model; both record a `poller.error`.
 
 ## Evaluating Whistle
 

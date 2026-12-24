@@ -39,7 +39,10 @@ import struct
 import os
 import select
 import base64
+import socket
+import urllib.error
 import urllib.request
+import uuid
 from collections import deque
 import numpy as np
 from pathlib import Path
@@ -48,6 +51,8 @@ from urllib.parse import urlparse
 import events
 import clips
 import outputs
+import incident_summary
+import shift_change
 from store import DEFAULT_DB_PATH, DEFAULT_RETENTION_DAYS, Store
 
 # ---------------------------------------------------------------------------
@@ -155,7 +160,7 @@ class GroupOutputs:
                          {"content": event["render"]["discord"]},
                          {"Content-Type": "application/json",
                           "User-Agent": "ScannerFeed/1.0"})
-        if self.feed_url:
+        if self.feed_url and event["type"] not in outputs.FeedDestination.excluded_types:
             _post_inline(self.feed_url.rstrip("/") + "/ingest",
                          {"line": event["render"]["plain"],
                           "type": events.legacy_line_type(event)},
@@ -262,6 +267,29 @@ def pcm_to_wav_bytes(audio_np):
     return bytes(buf)
 
 
+def clean_whisper_output(stdout):
+    """whisper's text output, one segment per line, as one line of transcript.
+
+    whisper-cli and whisper-server print the same format, and both go through
+    here so the same audio comes back as the same text whichever ran it.
+    """
+    lines = []
+    for line in stdout.splitlines():
+        text = line.strip()
+        if text.startswith("[") and "-->" in text:
+            bracket_end = text.rfind("]")
+            if bracket_end >= 0:
+                text = text[bracket_end + 1:].strip()
+        text = re.sub(r'\*[^*]+\*', '', text).strip()
+        text = re.sub(r'\[[^\]]*\]', '', text).strip()
+        text = re.sub(r'\([^)]*\)', '', text).strip()
+        # What is left of a split character is noise, not text.
+        text = text.replace("�", "").strip()
+        if text and text not in HALLUCINATIONS:
+            lines.append(text)
+    return " ".join(lines)
+
+
 def transcribe_chunk(whisper_bin, model_path, wav_bytes, prompt=None, beam_size=BEAM_SIZE,
                      on_error=None):
     """Returns the transcript, "" when there was nothing transcribable, or None
@@ -299,21 +327,7 @@ def transcribe_chunk(whisper_bin, model_path, wav_bytes, prompt=None, beam_size=
                 on_error("whisper_exit",
                          f"whisper exited {result.returncode}: " + " | ".join(tail))
             return None
-        lines = []
-        for line in result.stdout.splitlines():
-            text = line.strip()
-            if text.startswith("[") and "-->" in text:
-                bracket_end = text.rfind("]")
-                if bracket_end >= 0:
-                    text = text[bracket_end + 1:].strip()
-            text = re.sub(r'\*[^*]+\*', '', text).strip()
-            text = re.sub(r'\[[^\]]*\]', '', text).strip()
-            text = re.sub(r'\([^)]*\)', '', text).strip()
-            # What is left of a split character is noise, not text.
-            text = text.replace("�", "").strip()
-            if text and text not in HALLUCINATIONS:
-                lines.append(text)
-        return " ".join(lines)
+        return clean_whisper_output(result.stdout)
     except subprocess.TimeoutExpired:
         print(f"[debug] whisper timeout (>60s)")
         if on_error is not None:
@@ -328,6 +342,248 @@ def transcribe_chunk(whisper_bin, model_path, wav_bytes, prompt=None, beam_size=
         return None
     finally:
         os.unlink(tmp.name)
+
+
+# ===================================================================
+# Degenerate output: "... ... ..." from clear speech
+# ===================================================================
+# Beam search occasionally locks onto " ..." on a long transmission and
+# repeats it until end-of-text: 17 tokens of dots from 22s of clear speech.
+# whisper.cpp's own guard against repetition (temperature fallback on low
+# entropy) only looks at outputs over 32 tokens, and the dots are confident
+# enough to pass the logprob check, so whisper accepts them first time.
+# A different beam width decodes the same audio cleanly, so retry with one.
+DEGENERATE_RETRY_BEAMS = (5, 1)
+
+
+def is_degenerate(text):
+    """Text with no letters or digits at all: whisper heard something but
+    produced only punctuation. Not "" — that is a verdict of silence."""
+    return bool(text) and not any(c.isalnum() for c in text)
+
+
+def transcribe_with_retry(run, beam_size=BEAM_SIZE, retry_beams=DEGENERATE_RETRY_BEAMS):
+    """run(beam_size) -> text / "" / None, as transcribe_chunk returns.
+
+    Retries degenerate output at each of retry_beams until one gives real
+    text. If none does, or whisper fails on a retry, the original output is
+    returned: it still carries the clip to the feed, where it can be played,
+    instead of "" condemning speech as silence.
+    """
+    text = run(beam_size)
+    if not is_degenerate(text):
+        return text
+    for beam in retry_beams:
+        if beam == beam_size:
+            continue
+        print(f"[warn] whisper gave only punctuation at beam {beam_size}; "
+              f"retrying at beam {beam}")
+        retry = run(beam)
+        if retry is None:
+            break
+        if retry and not is_degenerate(retry):
+            return retry
+    return text
+
+
+# ===================================================================
+# whisper-server: the model stays loaded between transmissions
+# ===================================================================
+# whisper-cli loads large-v3 from disk on every call. On Jarvis that is ~2.1s
+# of a typical ~2.4s transmission, so ~90% of the transcription worker's time
+# went to loading the model, not running it. whisper-server loads it once.
+WHISPER_SERVER_PORT = 8178
+WHISPER_SERVER_TIMEOUT_S = 60
+# A server that will not come up (port taken, bad model) is retried this often
+# rather than on every transmission; whisper-cli carries the load meanwhile.
+WHISPER_SERVER_RESTART_S = 30
+
+
+class WhisperServerUnreachable(Exception):
+    """Nothing answered: the server is down, not the transmission bad.
+    The caller can retry this audio elsewhere without double-spending."""
+
+
+def _multipart(fields, file_field, filename, file_bytes):
+    boundary = uuid.uuid4().hex
+    body = bytearray()
+    for name, value in fields.items():
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f"name=\"{name}\"\r\n\r\n{value}\r\n").encode("utf-8")
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
+             f"filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n").encode("utf-8")
+    body += file_bytes
+    body += f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+def transcribe_chunk_server(server_url, wav_bytes, prompt=None, beam_size=BEAM_SIZE,
+                            on_error=None, timeout=WHISPER_SERVER_TIMEOUT_S):
+    """transcribe_chunk against a running whisper-server, with the same
+    contract: text, "" for nothing transcribable, None when whisper failed.
+
+    Raises WhisperServerUnreachable when no server answered, so the caller
+    can fall back to whisper-cli instead of losing the transmission to an
+    outage of the server rather than of whisper.
+    """
+    # best_of is sent because the server's default (2) is not whisper-cli's
+    # (5); it only matters when decoding falls back to sampling, but the two
+    # paths should decode identically.
+    fields = {"response_format": "text", "language": "en", "no_timestamps": "true",
+              "beam_size": str(beam_size), "best_of": "5"}
+    if prompt:
+        fields["prompt"] = prompt
+    body, content_type = _multipart(fields, "file", "chunk.wav", wav_bytes)
+    req = urllib.request.Request(server_url, data=body,
+                                 headers={"Content-Type": content_type})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace").strip()[:200]
+        print(f"[debug] whisper-server failed (HTTP {e.code}): {detail}")
+        if on_error is not None:
+            on_error("whisper_exit", f"whisper-server HTTP {e.code}: {detail}")
+        return None
+    except (TimeoutError, socket.timeout):
+        print(f"[debug] whisper-server timeout (>{timeout}s)")
+        if on_error is not None:
+            on_error("whisper_timeout", f"whisper-server did not answer within {timeout}s")
+        return None
+    except (urllib.error.URLError, ConnectionError) as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            print(f"[debug] whisper-server timeout (>{timeout}s)")
+            if on_error is not None:
+                on_error("whisper_timeout", f"whisper-server did not answer within {timeout}s")
+            return None
+        raise WhisperServerUnreachable(str(reason)) from e
+    except Exception as e:
+        print(f"[debug] whisper-server failed ({type(e).__name__}: {e})")
+        if on_error is not None:
+            on_error("whisper_failed", f"{type(e).__name__}: {e}")
+        return None
+    # Decoded leniently for the same reason as whisper-cli's stdout: tokens
+    # are bytes, and a character split across two is invalid UTF-8.
+    return clean_whisper_output(raw.decode("utf-8", errors="replace"))
+
+
+class WhisperServer:
+    """A whisper-server child process, with whisper-cli as the fallback.
+
+    The server is an optimisation, never a dependency: until it answers
+    /health, after it dies, or while it is restarting, transcribe() runs
+    whisper-cli exactly as before. A transmission is only lost to whisper
+    failing on it, never to the server being down.
+
+    A server that times out is killed and restarted rather than reused: it
+    transcribes under one lock, so a wedged request would stall every one
+    after it.
+    """
+
+    def __init__(self, server_bin, whisper_bin, model_path, port=WHISPER_SERVER_PORT,
+                 threads=4):
+        self.server_bin = server_bin
+        self.whisper_bin = whisper_bin
+        self.model_path = model_path
+        self.port = port
+        self.threads = threads
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.proc = None
+        self.stderr_tail = StderrTail()
+        self.ready = False
+        self.last_start = 0.0
+        self.fallbacks = 0
+
+    def start(self):
+        self.stop()
+        cmd = [self.server_bin, "--model", self.model_path, "--host", "127.0.0.1",
+               "--port", str(self.port), "--threads", str(self.threads),
+               "--language", "en", "--no-timestamps"]
+        self.last_start = time.monotonic()
+        self.ready = False
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE)
+        except OSError as e:
+            print(f"[warn] whisper-server did not start ({e}); using whisper-cli")
+            self.proc = None
+            return
+        self.stderr_tail = StderrTail()
+        threading.Thread(target=_drain_stderr, args=(self.proc, self.stderr_tail),
+                         daemon=True).start()
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
+        self.ready = False
+
+    def _healthy(self, timeout=0.5):
+        try:
+            with urllib.request.urlopen(self.base_url + "/health", timeout=timeout) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def wait_ready(self, timeout=120):
+        """Block until the model is loaded, for startup; False on giving up."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.proc is None or self.proc.poll() is not None:
+                return False
+            if self._healthy():
+                self.ready = True
+                return True
+            time.sleep(0.25)
+        return False
+
+    def _usable(self):
+        if self.ready and self.proc is not None and self.proc.poll() is None:
+            return True
+        if self.proc is not None and self.proc.poll() is None:
+            # Started but not yet answering: model still loading.
+            self.ready = self._healthy()
+            return self.ready
+        # Dead or never started. Restart, but not more often than
+        # WHISPER_SERVER_RESTART_S, so a server that cannot bind its port
+        # does not cost a spawn per transmission.
+        if time.monotonic() - self.last_start >= WHISPER_SERVER_RESTART_S:
+            if self.proc is not None:
+                tail = " | ".join(self.stderr_tail.snapshot()[-3:])
+                print(f"[warn] whisper-server exited {self.proc.returncode}; "
+                      f"restarting ({tail})")
+            self.start()
+        return False
+
+    def transcribe(self, wav_bytes, prompt=None, beam_size=BEAM_SIZE, on_error=None):
+        if self._usable():
+            server_errors = []
+            try:
+                text = transcribe_chunk_server(
+                    self.base_url + "/inference", wav_bytes, prompt=prompt,
+                    beam_size=beam_size,
+                    on_error=lambda k, d: server_errors.append((k, d)))
+            except WhisperServerUnreachable as e:
+                print(f"[warn] whisper-server unreachable ({e}); "
+                      f"falling back to whisper-cli")
+                self.ready = False
+            else:
+                if server_errors and server_errors[0][0] == "whisper_timeout":
+                    print("[warn] whisper-server timed out; restarting it")
+                    self.start()
+                if on_error is not None:
+                    for kind, detail in server_errors:
+                        on_error(kind, detail)
+                return text
+        self.fallbacks += 1
+        return transcribe_chunk(self.whisper_bin, self.model_path, wav_bytes,
+                                prompt=prompt, beam_size=beam_size, on_error=on_error)
 
 
 # ===================================================================
@@ -521,8 +777,12 @@ def stream_reader_thread(stream_name, ffmpeg_proc, work_queue, stop_event, debug
             # Data is available, reset timeout counter
             consecutive_timeouts = 0
 
+            # os.read returns whatever select saw, where stdout.read(n) blocks
+            # until it has all n bytes. An ffmpeg that stalls mid-chunk then
+            # left this thread stuck in read(), never reaching the stall
+            # check above. raw_buffer below already reassembles partial reads.
             try:
-                data = ffmpeg_proc.stdout.read(mini_chunk_bytes)
+                data = os.read(ffmpeg_proc.stdout.fileno(), mini_chunk_bytes)
             except Exception as e:
                 print(f"[{format_timestamp()}] [{stream_name}] READ ERROR: {type(e).__name__}: {e}")
                 exited("read_error", f"reading ffmpeg output failed: {type(e).__name__}: {e}")
@@ -532,9 +792,7 @@ def stream_reader_thread(stream_name, ffmpeg_proc, work_queue, stop_event, debug
                 print(f"[{format_timestamp()}] [{stream_name}] EOF: stdout closed")
                 exited("eof", "ffmpeg closed its output")
                 break
-            if len(data) < mini_chunk_bytes:
-                print(f"[{format_timestamp()}] [{stream_name}] PARTIAL READ: {len(data)}/{mini_chunk_bytes} bytes")
-            
+
             # Update activity tracking
             update_stream_activity(stream_name)
             
@@ -749,6 +1007,8 @@ def load_config(config_path):
         "whisper": whisper_cfg,
         "store": store_cfg,
         "audio": audio_cfg,
+        "shift_change": shift_change.parse_config(raw.get("shift_change")),
+        "incident_summary": incident_summary.parse_config(raw.get("incident_summary")),
         "groups": groups,
         "all_streams": all_streams,
     }
@@ -897,6 +1157,11 @@ def main():
     parser.add_argument("--model", "-m", default="large-v3")
     parser.add_argument("--model-path", "-M")
     parser.add_argument("--whisper-bin", "-w")
+    parser.add_argument("--whisper-server", metavar="BIN",
+                        help="Keep the model loaded in this whisper-server "
+                             "instead of loading it per transmission (also "
+                             "whisper.server.bin in config.json). It must be "
+                             "built with patches/whisper-server-reset-state.patch.")
     parser.add_argument("--no-tones", action="store_true")
     parser.add_argument("--no-color", action="store_true")
     parser.add_argument("--debug-vad", action="store_true")
@@ -1104,6 +1369,39 @@ def main():
         sys.exit(1)
     print(f"[init] Model: {model_path}")
 
+    # --- whisper-server (optional) ---
+    # `"server": {"bin": "...", "port": 8178, "threads": 4}`. There is no
+    # default bin: a stock whisper-server reuses one decoder state across
+    # requests, so the same audio transcribes differently depending on what
+    # came before it (0/12 clips stable over 4 rounds on our traffic, against
+    # 12/12 for whisper-cli). It runs, and looks fine, so it has to be chosen
+    # on purpose: build it with patches/whisper-server-reset-state.patch.
+    server_cfg = dict(w_cfg.get("server") or {})
+    if args.whisper_server:
+        server_cfg["bin"] = args.whisper_server
+    whisper_server = None
+    if server_cfg:
+        server_bin = server_cfg.get("bin")
+        if not server_bin:
+            print("[warn] whisper.server has no bin; using whisper-cli "
+                  "(see patches/whisper-server-reset-state.patch)")
+        elif not Path(server_bin).exists():
+            print(f"[warn] whisper-server not found at {server_bin}; using whisper-cli")
+        else:
+            whisper_server = WhisperServer(
+                server_bin, whisper_bin, model_path,
+                port=server_cfg.get("port", WHISPER_SERVER_PORT),
+                threads=server_cfg.get("threads", 4))
+            whisper_server.start()
+            t0 = time.monotonic()
+            if whisper_server.wait_ready():
+                print(f"[init] whisper-server: {whisper_server.base_url} "
+                      f"(model loaded in {time.monotonic() - t0:.1f}s)")
+            else:
+                tail = " | ".join(whisper_server.stderr_tail.snapshot()[-3:])
+                print(f"[warn] whisper-server not ready; using whisper-cli "
+                      f"until it is ({tail})")
+
     # --- Build lookups ---
     stream_group_map = {}   # stream_name -> group_name
     stream_jargon = {}      # stream_name -> prompt or None
@@ -1264,6 +1562,60 @@ def main():
         else:
             print("[init] Output workers: none configured")
 
+    # --- Shift change ---
+    # Summaries are appended to the log like any other event, so they need the
+    # store, and they are Discord-only, so only streams in a group with a
+    # webhook get one.
+    shift_cfg = config.get("shift_change")
+    if shift_cfg is not None:
+        targets = [(group_name, s["name"], g["outputs"].emit)
+                   for group_name, g in groups.items()
+                   if g["outputs"].discord_webhook
+                   for s in g["streams"]]
+        if store is None:
+            print("[init] Shift change: disabled (needs the state store)")
+        elif not targets:
+            print("[init] Shift change: disabled (no group has a Discord webhook)")
+        else:
+            summarizer = shift_change.make_summarizer(shift_cfg)
+            if summarizer is None:
+                print("[warn] Shift change: no OpenAI API key "
+                      "(shift_change.openai.api_key) and no local base_url; "
+                      "summaries will be the automatic fallback only")
+            shift_change.ShiftScheduler(
+                store.events, store.kv, targets, shift_cfg, summarizer, stop_event,
+                health=events.PollerHealth("shift_change", target="llm",
+                                           emit=store.events.append),
+            ).start()
+            times = ", ".join(f"{h:02d}:{m:02d}" for h, m in shift_cfg["times"])
+            print(f"[init] Shift change: {times} {shift_cfg['timezone']}, "
+                  f"{len(targets)} stream(s)"
+                  + (f", {shift_change.describe(summarizer)}" if summarizer else ""))
+
+    # --- Incident summaries ---
+    # Same shape as Shift Change: appended to the log, Discord-only. No local
+    # fallback — see incident_summary.py.
+    incident_cfg = config.get("incident_summary")
+    if incident_cfg is not None:
+        targets = incident_summary.targets_for(groups)
+        summarizer = incident_summary.make_summarizer(incident_cfg)
+        if store is None:
+            print("[init] Incident summaries: disabled (needs the state store)")
+        elif not targets:
+            print("[init] Incident summaries: disabled (no group with PulsePoint "
+                  "has a Discord webhook)")
+        elif summarizer is None:
+            print("[warn] Incident summaries: disabled (no API key in "
+                  "incident_summary.openai.api_key)")
+        else:
+            incident_summary.IncidentSummaryWorker(
+                store.events, store.kv, targets, incident_cfg, summarizer, stop_event,
+                health=events.PollerHealth("incident_summary", target="llm",
+                                           emit=store.events.append),
+            ).start()
+            print(f"[init] Incident summaries: {', '.join(targets)}, "
+                  f"{shift_change.describe(summarizer)}")
+
     # --- Tone lookup reloader (per-stream) ---
     if stream_tone_detectors:
         from tone_detector import load_lookup_table
@@ -1400,13 +1752,16 @@ def main():
 
         stderr is left to its drain thread, which closes it at EOF. Closing it
         here would contend with that thread's readline for the buffer lock.
+
+        stdout is closed only once ffmpeg is dead, for the same reason. On
+        2026-11-29 a Kelowna ffmpeg ignored SIGTERM while its reader sat inside
+        stdout.read(); close() waited on the buffer lock that read held, so the
+        watchdog blocked here holding managed_lock. No stream was restarted for
+        hours after that, and SIGTERM to the scanner hung too. Once ffmpeg is
+        dead, the reader's read() sees EOF and lets go of the lock.
         """
         try:
             proc.terminate()
-        except Exception:
-            pass
-        try:
-            proc.stdout.close()  # Unblocks the reader thread's read() call
         except Exception:
             pass
         try:
@@ -1417,6 +1772,10 @@ def main():
                 proc.wait(timeout=2)
             except Exception:
                 pass
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
 
     def record_restart(ms, kind, detail):
         """Record why a stream is being restarted, with ffmpeg's last words."""
@@ -1606,6 +1965,8 @@ def main():
         with managed_lock:
             for ms in managed_streams:
                 kill_ffmpeg(ms["proc"])
+        if whisper_server is not None:
+            whisper_server.stop()
         sys.exit(exit_code)
 
     signal.signal(signal.SIGINT, shutdown)
@@ -1667,9 +2028,15 @@ def main():
         with transcribe_lock:
             t0 = time.monotonic()
             wav_bytes = pcm_to_wav_bytes(audio_np)
-            text = transcribe_chunk(whisper_bin, model_path, wav_bytes,
-                                     prompt=prompt, beam_size=BEAM_SIZE,
-                                     on_error=lambda k, d: whisper_error.append((k, d)))
+            on_error = lambda k, d: whisper_error.append((k, d))
+            if whisper_server is not None:
+                run = lambda beam: whisper_server.transcribe(
+                    wav_bytes, prompt=prompt, beam_size=beam, on_error=on_error)
+            else:
+                run = lambda beam: transcribe_chunk(
+                    whisper_bin, model_path, wav_bytes, prompt=prompt,
+                    beam_size=beam, on_error=on_error)
+            text = transcribe_with_retry(run, beam_size=BEAM_SIZE)
             elapsed = time.monotonic() - t0
 
         transcribe_health = stream_health.get(stream_name, {}).get("transcribe")

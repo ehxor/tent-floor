@@ -1,0 +1,88 @@
+# Place names
+Kamloops
+Logan Lake
+Merritt
+Ashcroft
+Cache Creek
+Savona
+Chase
+Pritchard
+Monte Creek
+Falkland
+Westwold
+Douglas Lake
+Quilchena
+Lower Nicola
+Princeton
+Tulameen
+Coalmont
+Hedley
+Keremeos
+Cawston
+Olalla
+Osoyoos
+Oliver
+Okanagan Falls
+Kaleden
+Penticton
+Naramata
+Summerland
+Peachland
+West Kelowna
+Kelowna
+Lake Country
+Winfield
+Oyama
+Vernon
+Coldstream
+Lumby
+Armstrong
+Spallumcheen
+Enderby
+
+Two Two
+Twenty
+Seven-Three
+Three Eight Alpha
+Two two alpha one
+Five-two-alpha-two
+Five-one-alpha-one
+
+# Common dispatch terms
+Command
+Engine
+Tender
+Paging
+Page
+Routine
+Enroute
+Responding
+Roger
+CAD
+MVI
+Code 3
+Structure fire
+Working fire
+BCAS
+EHS
+BCEHS
+RCMP
+First responder
+Mutual aid
+Staging
+Alpha
+Bravo
+Charlie
+Delta
+Echo
+Sierra
+Sixes
+Fives
+Refusal
+Emerge
+MESA
+
+Yellow
+Orange
+Red
+Purple

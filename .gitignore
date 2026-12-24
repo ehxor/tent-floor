@@ -15,3 +15,21 @@ clips/
 
 # Unknown two-tone pages, appended at runtime for growing the lookup tables
 unknown_tones_*.log
+
+# Local launch scripts (they carry tokens)
+run.sh
+admin.sh
+
+# Logs, and data built from transcripts
+logs/
+whistle.csv
+stack_dump.txt
+tone_proposals.yaml
+
+# Local copies, backups and scratch checkouts
+config.json.*
+tone_lookup.json.updated
+scanner_transcribe_gpu.py2
+.git-bak/
+head/
+tent-floor/

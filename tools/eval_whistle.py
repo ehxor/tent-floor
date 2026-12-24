@@ -210,6 +210,12 @@ def render_diff(ops):
     return " ".join(parts)
 
 
+def whistle_empty(rows):
+    """Scored rows where whisper heard words and Whistle heard none."""
+    return [r for r in rows
+            if r.get("score") and r["score"]["ref_words"] and not r["score"]["hyp_words"]]
+
+
 def summarize(rows):
     """Corpus totals over scored rows."""
     scored = [r for r in rows if r.get("score")]
@@ -228,7 +234,7 @@ def summarize(rows):
         "corpus_cer": char_edits / ref_chars if ref_chars else 0.0,
         "median_wer": wers[len(wers) // 2] if wers else 0.0,
         "exact": sum(1 for r in scored if r["score"]["word_edits"] == 0),
-        "whistle_empty": sum(1 for r in scored if not r["score"]["hyp_words"]),
+        "whistle_empty": len(whistle_empty(scored)),
         "sub": sum(r["score"]["sub"] for r in scored),
         "del": sum(r["score"]["del"] for r in scored),
         "ins": sum(r["score"]["ins"] for r in scored),
@@ -357,6 +363,20 @@ def print_report(rows, summary, normalizer_name, worst):
             print(f"    whistle: {r['whistle_text'] or '(empty)'}")
             print(f"    diff:    {render_diff(s['ops'])}")
 
+    empty = whistle_empty(rows)
+    if empty:
+        print(f"\nWhistle heard nothing, whisper heard something ({len(empty)})")
+        for r in empty:
+            print(f"\n  #{r['seq']} {r['stream']} {r['ts']}  {r['duration_s'] or 0:.1f}s  "
+                  f"clip {r['clip_id'][:12]}")
+            print(f"    whisper: {r['whisper_text']}  ({r['score']['ref_words']} words, "
+                  f"{r['whisper_model'] or '?'})")
+            # Whistle may have produced text that the scanner's cleanup removed.
+            if r.get("whistle_raw"):
+                print(f"    whistle raw (removed by cleanup): {r['whistle_raw']}")
+            if r.get("whistle_language"):
+                print(f"    whistle language: {r['whistle_language']}")
+
     print("\nSummary")
     print(f"  clips scored        {summary['clips']}  ({summary['failed']} failed)")
     print(f"  corpus WER          {summary['corpus_wer']:.3f}   "
@@ -447,7 +467,7 @@ def main(argv=None):
             "seq": c["seq"], "ts": c["ts"], "group_name": c["group_name"],
             "stream": c["stream"], "clip_id": c["clip_id"], "duration_s": c["duration_s"],
             "whisper_model": c["model"], "whisper_latency_s": c["latency_s"],
-            "whisper_text": c["text"] or "", "whistle_text": None, "whistle_s": None,
+            "whisper_text": c["text"] or "", "whistle_text": None, "whistle_raw": None, "whistle_s": None,
             "whistle_language": None, "error": None, "score": None,
         }
         rows.append(row)
@@ -468,6 +488,7 @@ def main(argv=None):
             row["error"] = f"whistle: {type(e).__name__}: {e}"
             continue
         text = (result.get("text") or "").strip()
+        row["whistle_raw"] = text
         row["whistle_text"] = text if args.raw else clean_like_scanner(text, hallucinations)
         row["whistle_language"] = result.get("language")
         row["score"] = score(row["whisper_text"], row["whistle_text"], normalize)

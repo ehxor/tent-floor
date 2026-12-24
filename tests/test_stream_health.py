@@ -166,10 +166,10 @@ class StderrDrainTests(unittest.TestCase):
 class FakeProc:
     """An ffmpeg whose stdout is a pipe we control."""
 
-    def __init__(self):
+    def __init__(self, buffering=0):
         import os
         r, self._w = os.pipe()
-        self.stdout = open(r, "rb", buffering=0)
+        self.stdout = open(r, "rb", buffering=buffering)
         self.returncode = None
 
     def poll(self):
@@ -217,6 +217,26 @@ class ReaderExitTests(unittest.TestCase):
                 mock.patch.object(stg, "MAX_CONSECUTIVE_TIMEOUTS", 2):
             status = self._run_reader(proc)
         self.assertEqual(status["exit"][0], "stalled")
+
+    def test_a_stall_mid_chunk_is_still_noticed(self):
+        # Popen's stdout is buffered, and a buffered read(n) waits for all n
+        # bytes. An ffmpeg that went quiet partway through a mini-chunk used to
+        # leave the reader blocked in read(), past its own stall check.
+        import os
+        proc = FakeProc(buffering=-1)
+        os.write(proc._w, b"\0" * 100)
+        result = {}
+
+        def run():
+            result["status"] = self._run_reader(proc)
+
+        with mock.patch.object(stg, "READ_TIMEOUT_S", 0.05), \
+                mock.patch.object(stg, "MAX_CONSECUTIVE_TIMEOUTS", 2):
+            reader = threading.Thread(target=run, daemon=True)
+            reader.start()
+            reader.join(5)
+        self.assertFalse(reader.is_alive(), "reader stuck in read()")
+        self.assertEqual(result["status"]["exit"][0], "stalled")
 
     def test_a_full_queue_records_a_dropped_transmission(self):
         emitted = []

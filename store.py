@@ -607,6 +607,24 @@ class EventLog:
             rows = self.store.conn.execute(sql, params).fetchall()
         return [(row["seq"], json.loads(row["body"])) for row in rows]
 
+    def window(self, start, end, group, stream, types):
+        """One stream's events of `types` appended in [start, end) epoch
+        seconds, oldest first — plus its group's stream-less events, which is
+        where the pollers' CAD and wildfire events live.
+
+        Bounded by append time rather than `ts`, because append time is
+        indexed and the two differ by transcription latency at most.
+        """
+        types = list(types)
+        sql = (f"SELECT seq, body FROM events "
+               f"WHERE created_at >= ? AND created_at < ? AND group_name = ? "
+               f"AND (stream = ? OR stream IS NULL) "
+               f"AND type IN ({', '.join('?' * len(types))}) ORDER BY seq")
+        with self.store.lock:
+            rows = self.store.conn.execute(
+                sql, [start, end, group, stream] + types).fetchall()
+        return [(row["seq"], json.loads(row["body"])) for row in rows]
+
     def latest_seq(self, group=None):
         """The head of the log, optionally for one group.
 

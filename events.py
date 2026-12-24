@@ -34,6 +34,7 @@ Requirements:
     None (stdlib only)
 """
 
+import hashlib
 import os
 import random
 import socket
@@ -85,6 +86,15 @@ STREAM_COMPONENTS = ("audio", "queue", "transcribe")
 # back", so `store.py --health` can say which state it is in now.
 PROCESS_STARTED = "process.started"
 PROCESS_EXITED = "process.exited"
+
+# Shift Change: a summary of one stream's major events over the shift that just
+# ended, written at each shift boundary by shift_change.py. Derived, not
+# observed — it is built from the events above, and cites them by ID.
+SHIFT_SUMMARY = "shift.summary"
+
+# A summary of one PulsePoint incident, written by incident_summary.py once the
+# incident clears. Derived in the same way, and cites its events the same way.
+INCIDENT_SUMMARY = "incident.summary"
 
 # ---------------------------------------------------------------------------
 # Tiers
@@ -170,6 +180,16 @@ def _encode(value, length):
         out.append(_CROCKFORD[value & 0x1F])
         value >>= 5
     return "".join(reversed(out))
+
+
+def ulid_for(ms, key):
+    """A ULID that is a pure function of a millisecond timestamp and a key.
+
+    For events that a rerun must not duplicate: the log is idempotent on ID, so
+    deriving the ID from what the event *is* makes appending it twice a no-op.
+    """
+    rand = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:10], "big")
+    return _encode(ms, 10) + _encode(rand, 16)
 
 
 def new_ulid():

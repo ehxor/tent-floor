@@ -115,6 +115,8 @@ have reinvented the problem this whole design exists to solve.
 | `wildfire.update` | BC Wildfire | public |
 | `wildfire.removed` | BC Wildfire | public |
 | `stream.up` / `stream.down` | stream watchdog | public |
+| `shift.summary` | shift_change.py | sensitive |
+| `incident.summary` | incident_summary.py | sensitive |
 
 ### Cross-cutting rules
 

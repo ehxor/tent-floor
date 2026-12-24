@@ -154,6 +154,7 @@ def _post(url, payload, headers):
 # ---------------------------------------------------------------------------
 class DiscordDestination:
     kind = "discord"
+    excluded_types = frozenset()
 
     def __init__(self, webhook_url):
         self.webhook_url = webhook_url
@@ -167,6 +168,10 @@ class DiscordDestination:
 
 class FeedDestination:
     kind = "feed"
+    # Shift and incident summaries are Discord-only for now. They are long,
+    # multi-line, and built from transcripts, none of which suits a one-line
+    # public feed.
+    excluded_types = frozenset({events.SHIFT_SUMMARY, events.INCIDENT_SUMMARY})
 
     def __init__(self, feed_url, feed_token):
         self.url = feed_url.rstrip("/") + "/ingest"
@@ -328,7 +333,9 @@ class OutputWorker(threading.Thread):
                 for seq, event in batch:
                     if self.stop_event.is_set():
                         return
-                    if event["type"] not in SUPPRESSED_TYPES:
+                    if (event["type"] not in SUPPRESSED_TYPES
+                            and event["type"] not in getattr(
+                                self.destination, "excluded_types", ())):
                         if not self._deliver(event):
                             return  # stopping mid-retry; cursor stays put
                     # Advance one at a time: a crash mid-batch re-sends at most
